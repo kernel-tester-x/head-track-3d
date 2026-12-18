@@ -146,9 +146,12 @@
 
 <script>
 (function () {
-  window.__showFatal = function (msg) {
+  var shown = false;
+  window.__showFatal = function (msg, force) {
     var f = document.getElementById("fatal");
     if (!f) return;
+    if (shown && !force) return;          // keep the first, most specific message
+    shown = true;
     f.querySelector("p").textContent = msg;
     f.hidden = false;
   };
@@ -158,7 +161,7 @@
     if (t && t.tagName === "SCRIPT") {
       window.__showFatal("A required script failed to load (" + (t.src || "inline module") + "). Check your connection and reload.");
     } else if (e && e.message) {
-      window.__showFatal("Startup error: " + e.message);
+      window.__showFatal("Startup error: " + e.message + (e.lineno ? " (line " + e.lineno + ")" : ""));
     }
   }, true);
   window.addEventListener("unhandledrejection", function (e) {
@@ -167,7 +170,7 @@
   });
   setTimeout(function () {
     if (!window.__booted) {
-      window.__showFatal("The 3D engine did not start. Your browser may be too old (needs ES modules and import maps: Chrome 89+, Safari 16.4+), or the CDN is blocked.");
+      window.__showFatal("The 3D engine did not start. Your browser may be too old (needs ES modules and import maps: Chrome 89+, Safari 16.4+), the CDN is blocked, or the page file is incomplete.");
     }
   }, 9000);
 })();
@@ -279,7 +282,7 @@ class OneEuro {
     this.x = v;
     this.dx = 0;
   }
-  filter(val, dt, bypass = false) {
+  filter(val, dt) {
     if (this.x === null || !(dt > 0)) {
       this.x = val;
       this.dx = 0;
@@ -288,10 +291,6 @@ class OneEuro {
     const rawDx = (val - this.x) / dt;
     const aD = this.alpha(this.dCutoff, dt);
     this.dx += aD * (rawDx - this.dx);
-    if (bypass) {
-      this.x = val;
-      return val;
-    }
     const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
     const a = this.alpha(cutoff, dt);
     this.x += a * (val - this.x);
@@ -309,20 +308,20 @@ const MP_BASE  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0";
 const MP_WASM  = MP_BASE + "/wasm";
 const MP_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task";
 
-const canvas   = $("scene");
-const app      = $("app");
-const video    = $("cam");
-const landing  = $("landing");
-const pipEl    = $("pip");
-const pipBoxEl = $("pipBox");
-const pipDotEl = $("pipDot");
-const ctlPanel = $("ctlPanel");
-const statusEl = $("status");
+const canvas    = $("scene");
+const app       = $("app");
+const video     = $("cam");
+const landing   = $("landing");
+const pipEl     = $("pip");
+const pipBoxEl  = $("pipBox");
+const pipDotEl  = $("pipDot");
+const ctlPanel  = $("ctlPanel");
+const statusEl  = $("status");
 const modeTxtEl = $("modeTxt");
-const fpsEl    = $("fps");
-const hxEl     = $("hx");
-const hyEl     = $("hy");
-const hzEl     = $("hz");
+const fpsEl     = $("fps");
+const hxEl      = $("hx");
+const hyEl      = $("hy");
+const hzEl      = $("hz");
 
 /* =====================================================================
    State
@@ -338,11 +337,11 @@ const S = {
   dprMode: "balanced"
 };
 
-const calib = { x: 0.5, y: 0.5, io: 0.2, logIo: Math.log(0.2), done: false };
-const raw   = { x: 0.5, y: 0.5, io: 0.2, logIo: Math.log(0.2), t: -1e9 };
-const filt  = { x: 0.5, y: 0.5, logIo: Math.log(0.2) };
+const calib = { x: 0.5, y: 0.5, logIo: Math.log(0.2), done: false };   // neutral pose (camera image space)
+const raw   = { x: 0.5, y: 0.5, io: 0.2, t: -1e9 };                    // latest measurement
+const filt  = { x: 0.5, y: 0.5, logIo: Math.log(0.2) };                // One-Euro filtered pose
 const touch = { x: 0, y: 0 };
-const cur   = { x: 0, y: 0, z: HZ0 };
+const cur   = { x: 0, y: 0, z: HZ0 };                                  // smoothed head position (world units)
 
 const fx  = new OneEuro(2.1, 11.2, 2.0);
 const fy  = new OneEuro(2.1, 11.2, 2.0);
@@ -388,7 +387,7 @@ try {
     preserveDrawingBuffer: false
   });
 } catch (e) {
-  window.__showFatal("WebGL is not available in this browser or device. (" + (e && e.message ? e.message : e) + ")");
+  window.__showFatal("WebGL is not available in this browser or device. (" + (e && e.message ? e.message : e) + ")", true);
   throw e;
 }
 renderer.setClearColor(0x060913, 1);
@@ -398,7 +397,7 @@ renderer.toneMappingExposure = 1.05;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x060913);
 
-// Procedural environment map once for gold reflections.
+// Procedural environment map, generated once, for the gold reflections.
 {
   const pmrem = new THREE.PMREMGenerator(renderer);
   scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -406,7 +405,6 @@ scene.background = new THREE.Color(0x060913);
   pmrem.dispose();
 }
 
-// Balanced supporting lights.
 scene.add(new THREE.HemisphereLight(0xaac8ff, 0x1a1030, 0.50));
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.5);
 keyLight.position.set(6, 9, 12);
@@ -462,15 +460,592 @@ function buildRoom() {
     L.c.push(col.r * fa, col.g * fa, col.b * fa, col.r * fb, col.g * fb, col.b * fb);
   };
 
+  // floor and ceiling
   for (const y of [-hh, hh]) {
     for (let i = 0; i <= nx; i++) { const x = -hw + (W * i) / nx; seg(grid, gcol, x, y, 0, x, y, -D); }
     for (let k = 0; k <= nz; k++) { const z = (-D * k) / nz; seg(grid, gcol, -hw, y, z, hw, y, z); }
   }
+  // left and right walls
   for (const x of [-hw, hw]) {
     for (let j = 0; j <= ny; j++) { const y = -hh + (H * j) / ny; seg(grid, gcol, x, y, 0, x, y, -D); }
     for (let k = 0; k <= nz; k++) { const z = (-D * k) / nz; seg(grid, gcol, x, -hh, z, x, hh, z); }
   }
+  // back wall
   for (let j = 0; j <= ny; j++) { const y = -hh + (H * j) / ny; seg(grid, gcol, -hw, y, -D, hw, y, -D); }
   for (let i = 0; i <= nx; i++) { const x = -hw + (W * i) / nx; seg(grid, gcol, x, -hh, -D, x, hh, -D); }
 
-  for (const sx of [-1, 1])
+  // brighter structural edges
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) seg(edge, ecol, sx * hw, sy * hh, 0, sx * hw, sy * hh, -D);
+  const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+  for (const z of [0, -D]) {
+    for (let i = 0; i < 4; i++) {
+      const a = corners[i], b = corners[(i + 1) % 4];
+      seg(edge, ecol, a[0], a[1], z, b[0], b[1], z);
+    }
+  }
+
+  room.add(makeLines(grid, 0.6), makeLines(edge, 0.95));
+  scene.add(room);
+}
+
+/* =====================================================================
+   Hero torus knot + low-poly polyhedra
+   ===================================================================== */
+const knot = new THREE.Mesh(
+  new THREE.TorusKnotGeometry(1.0, 0.33, 300, 48, 2, 3),
+  new THREE.MeshStandardMaterial({ color: 0xffc247, metalness: 1.0, roughness: 0.16, envMapIntensity: 1.3 })
+);
+knot.scale.setScalar(1.9);
+knot.position.set(0, 0, -0.45 * D);
+scene.add(knot);
+
+function makeGeo(type, r) {
+  switch (type) {
+    case "oct":  return new THREE.OctahedronGeometry(r, 0);
+    case "ico":  return new THREE.IcosahedronGeometry(r, 0);
+    case "dod":  return new THREE.DodecahedronGeometry(r, 0);
+    case "tet":  return new THREE.TetrahedronGeometry(r * 1.15, 0);
+    default:     return new THREE.BoxGeometry(r * 1.5, r * 1.5, r * 1.5);
+  }
+}
+
+// [shape, color, u (-1..1 across width), v (-1..1 across height), depth fraction of D, size as fraction of M]
+const POLYS = [
+  ["oct",  0x22d3ee, -0.70,  0.55,  0.55, 0.075],
+  ["ico",  0xff4fa3,  0.75, -0.45,  0.35, 0.085],
+  ["dod",  0x9b5cff, -0.60, -0.62,  0.70, 0.080],
+  ["tet",  0xfacc15,  0.50,  0.72,  0.80, 0.080],
+  ["cube", 0x4ade80, -0.85,  0.05,  0.30, 0.060],
+  ["oct",  0xff8a1f,  0.20, -0.85,  0.60, 0.070],
+  ["ico",  0x14b8a6, -0.20,  0.88,  0.45, 0.065],
+  ["dod",  0x3b82f6,  0.85,  0.20,  0.85, 0.085],
+  ["tet",  0xff4fa3, -0.40, -0.10,  0.92, 0.080],
+  ["cube", 0x9b5cff,  0.05,  0.45,  0.14, 0.050],
+  ["oct",  0xfacc15,  0.72, -0.08,  0.20, 0.055],
+  ["ico",  0x22d3ee, -0.55,  0.30,  0.95, 0.070],
+  ["dod",  0xff8a1f,  0.55, -0.30, -0.04, 0.045],   // pops out in front of the screen
+  ["tet",  0x4ade80, -0.45, -0.72,  0.02, 0.050],   // right at the screen plane
+];
+
+const polys = POLYS.map((d, i) => {
+  const [type, color, u, v, zf, sz] = d;
+  const r = sz * M;
+  const mesh = new THREE.Mesh(
+    makeGeo(type, r),
+    new THREE.MeshStandardMaterial({
+      color, roughness: 0.4, metalness: 0.15, flatShading: true, emissive: color, emissiveIntensity: 0.12
+    })
+  );
+  mesh.rotation.set(i * 0.7, i * 1.3, i * 0.4);
+  scene.add(mesh);
+  const spin = new THREE.Vector3(
+    0.25 + ((i * 37) % 11) / 20,
+    0.30 + ((i * 53) % 13) / 22,
+    0.15 + ((i * 29) % 7) / 18
+  ).multiplyScalar(i % 2 ? 1 : -1);
+  return { mesh, u, v, z: -zf * D, r, spin };
+});
+
+function layoutObjects() {
+  for (const o of polys) {
+    const mx = W / 2 - o.r * 1.5;
+    const my = H / 2 - o.r * 1.5;
+    o.mesh.position.set(o.u * mx, o.v * my, o.z);
+  }
+}
+
+/* =====================================================================
+   Sizing (portrait / landscape aware) + render scale
+   ===================================================================== */
+function targetDpr() {
+  const d = window.devicePixelRatio || 1;
+  if (S.dprMode === "fast") return 1;
+  if (S.dprMode === "sharp") return Math.min(d, 2);
+  return Math.min(d, 1.5);
+}
+
+function resize() {
+  const w = Math.max(1, app.clientWidth);
+  const h = Math.max(1, app.clientHeight);
+  renderer.setPixelRatio(targetDpr());
+  renderer.setSize(w, h, false);
+  const aspect = w / h;
+  if (aspect >= 1) { H = M; W = M * aspect; } else { W = M; H = M / aspect; }
+  camera.aspect = aspect;
+  buildRoom();
+  layoutObjects();
+}
+let resizeQueued = false;
+function queueResize() {
+  if (resizeQueued) return;
+  resizeQueued = true;
+  requestAnimationFrame(() => { resizeQueued = false; resize(); });
+}
+window.addEventListener("resize", queueResize);
+window.addEventListener("orientationchange", () => { queueResize(); setTimeout(queueResize, 250); setTimeout(queueResize, 700); });
+if (window.visualViewport) window.visualViewport.addEventListener("resize", queueResize);
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(queueResize).observe(app);
+
+/* =====================================================================
+   True off-axis projection (camera never rotates; the frustum is sheared)
+   ===================================================================== */
+function applyOffAxis(hx, hy, hz) {
+  camera.position.set(hx, hy, hz);
+  camera.rotation.set(0, 0, 0);
+  camera.near = NEAR;
+  camera.far = FAR;
+  const s = NEAR / hz;
+  const left   = (-W / 2 - hx) * s;
+  const right  = ( W / 2 - hx) * s;
+  const bottom = (-H / 2 - hy) * s;
+  const top    = ( H / 2 - hy) * s;
+  camera.projectionMatrix.makePerspective(left, right, top, bottom, NEAR, FAR);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+}
+
+/* =====================================================================
+   MediaPipe face landmarker (lazy-loaded after the user gesture)
+   ===================================================================== */
+let mp = null, vision = null, landmarker = null, delegateUsed = "";
+let recovering = false, detectErrors = 0;
+let lastVideoTime = -1, lastTs = 0;
+
+function withTimeout(promise, ms, msg) {
+  let id;
+  const t = new Promise((_, rej) => { id = setTimeout(() => rej(new Error(msg)), ms); });
+  return Promise.race([promise, t]).finally(() => clearTimeout(id));
+}
+
+async function loadMP() {
+  if (mp) return mp;
+  let lastErr = null;
+  for (const url of [MP_BASE + "/vision_bundle.mjs", MP_BASE]) {
+    try {
+      const m = await import(url);
+      if (m && m.FaceLandmarker && m.FilesetResolver) { mp = m; return mp; }
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error("MediaPipe module could not be loaded.");
+}
+
+function makeLandmarker(delegate) {
+  return mp.FaceLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: MP_MODEL, delegate },
+    runningMode: "VIDEO",
+    numFaces: 1,
+    outputFaceBlendshapes: false,
+    outputFacialTransformationMatrixes: false,
+    minFaceDetectionConfidence: 0.5,
+    minFacePresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+}
+
+async function ensureLandmarker() {
+  if (landmarker) return;
+  await loadMP();
+  if (!vision) vision = await mp.FilesetResolver.forVisionTasks(MP_WASM);
+  try {
+    landmarker = await makeLandmarker("GPU");
+    delegateUsed = "GPU";
+  } catch (e) {
+    console.warn("GPU delegate failed, falling back to CPU:", e);
+    landmarker = await makeLandmarker("CPU");
+    delegateUsed = "CPU";
+  }
+}
+
+async function onDetectError(e) {
+  console.warn("detectForVideo failed:", e);
+  if (recovering) return;
+  recovering = true;
+  try {
+    if (delegateUsed === "GPU") {
+      try { landmarker.close(); } catch (_) {}
+      landmarker = null;
+      landmarker = await makeLandmarker("CPU");
+      delegateUsed = "CPU";
+      detectErrors = 0;
+      showToast("GPU face tracking failed on this device, so tracking switched to the CPU.");
+    } else if (++detectErrors >= 5) {
+      stopCamera();
+      showToast("Face tracking stopped: " + (e && e.message ? e.message : e) + " Touch controls are active.");
+    }
+  } catch (err) {
+    stopCamera();
+    showToast("Face tracking stopped: " + (err && err.message ? err.message : err) + " Touch controls are active.");
+  } finally {
+    recovering = false;
+  }
+}
+
+function faceActive(now) {
+  return camOn && ((now ?? performance.now()) - raw.t) < 700;
+}
+
+function detect(now) {
+  if (!camOn || !landmarker || recovering || document.hidden) return;
+  if (video.readyState < 2) return;                       // HAVE_CURRENT_DATA
+  if (video.currentTime === lastVideoTime) return;        // no new camera frame yet
+  lastVideoTime = video.currentTime;
+
+  let ts = performance.now();                             // strictly increasing for MediaPipe
+  if (ts <= lastTs) ts = lastTs + 1;
+  lastTs = ts;
+
+  let res;
+  try { res = landmarker.detectForVideo(video, ts); }
+  catch (e) { onDetectError(e); return; }
+  detectErrors = 0;
+
+  const lm = res && res.faceLandmarks && res.faceLandmarks[0];
+  if (!lm) return;
+  const a = lm[33], b = lm[263], n = lm[168];             // outer eye corners + nose bridge
+  if (!a || !b) return;
+
+  const vw = video.videoWidth || 320, vh = video.videoHeight || 240;
+  const ex = (a.x + b.x) / 2, ey = (a.y + b.y) / 2;
+  const px = n ? ex * 0.7 + n.x * 0.3 : ex;
+  const py = n ? ey * 0.7 + n.y * 0.3 : ey;
+  const io = Math.hypot((b.x - a.x) * vw, (b.y - a.y) * vh) / Math.max(vw, vh);
+  if (!(io > 0.01)) return;
+
+  const tNow = performance.now();
+  const wasActive = (tNow - raw.t) < 700;
+  const dtc = wasActive ? clamp((tNow - raw.t) / 1000, 0.004, 0.25) : 1 / 30;
+  if (!wasActive) { fx.reset(); fy.reset(); fio.reset(); }
+
+  filt.x = fx.filter(px, dtc);
+  filt.y = fy.filter(py, dtc);
+  filt.logIo = fio.filter(Math.log(io), dtc);
+
+  raw.x = px; raw.y = py; raw.io = io; raw.t = tNow;
+  camFrames++;
+  if (!calib.done) { calib.x = filt.x; calib.y = filt.y; calib.logIo = filt.logIo; calib.done = true; }
+
+  // Preview is mirrored, so flip x. Transform only (no layout) keeps this cheap.
+  pipDotEl.style.transform = "translate(" + ((1 - px) * pipW).toFixed(1) + "px," + (py * pipH).toFixed(1) + "px)";
+  pipDotEl.style.opacity = "1";
+}
+
+/* =====================================================================
+   Camera start / stop
+   ===================================================================== */
+function camErrMsg(e) {
+  const n = e && e.name;
+  if (n === "NotAllowedError" || n === "PermissionDeniedError")
+    return "Camera permission was denied. Allow camera access for this site in your browser settings, then tap Start Camera again, or use Touch Fallback.";
+  if (n === "NotFoundError" || n === "DevicesNotFoundError") return "No front camera was found on this device.";
+  if (n === "NotReadableError" || n === "TrackStartError") return "The camera is busy or unavailable. Another app may be using it.";
+  if (n === "OverconstrainedError") return "The camera doesn’t support the requested settings.";
+  if (n === "SecurityError") return "The browser blocked camera access. Open this page over HTTPS.";
+  return "Could not start the camera: " + (e && e.message ? e.message : e);
+}
+
+function stopStream() {
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  try { video.pause(); } catch (_) {}
+  video.srcObject = null;
+}
+
+function measurePip() {
+  const w = pipBoxEl.clientWidth, h = pipBoxEl.clientHeight;
+  if (w && h) { pipW = w; pipH = h; }
+}
+
+function updatePipAspect() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (vw && vh) pipBoxEl.style.aspectRatio = vw + " / " + vh;
+  measurePip();
+}
+video.addEventListener("loadedmetadata", updatePipAspect);
+video.addEventListener("resize", updatePipAspect);
+
+function updateCamBtn() {
+  $("btnCam").textContent = camOn ? "Stop camera" : "Start camera";
+}
+
+function stopCamera() {
+  camOn = false;
+  stopStream();
+  raw.t = -1e9;
+  pipEl.classList.add("off");
+  pipDotEl.style.opacity = "0";
+  updateCamBtn();
+}
+
+async function startCamera() {
+  clearErr();
+  if (camOn) return true;
+  if (!window.isSecureContext) {
+    showErr("Camera access needs HTTPS (or localhost). Host this file on an HTTPS site, or use Touch Fallback.");
+    return false;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showErr("This browser doesn’t support camera access. Use Touch Fallback.");
+    return false;
+  }
+
+  setBusyMsg("Requesting camera…");
+  let st;
+  try {
+    st = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 320 }, height: { ideal: 240 } },
+      audio: false
+    });
+  } catch (e) {
+    setBusyMsg("");
+    showErr(camErrMsg(e));
+    return false;
+  }
+
+  stream = st;
+  pipEl.classList.remove("off");                          // keep <video> rendered so iOS decodes frames
+  video.muted = true;
+  video.setAttribute("playsinline", "");
+  video.srcObject = st;
+  try { await video.play(); } catch (_) { /* autoplay attribute usually starts it anyway */ }
+
+  setBusyMsg("Loading face-tracking model…");
+  try {
+    await withTimeout(ensureLandmarker(), 45000, "Timed out while loading the face-tracking model.");
+  } catch (e) {
+    stopStream();
+    pipEl.classList.add("off");
+    setBusyMsg("");
+    showErr("Face tracking failed to load: " + (e && e.message ? e.message : e) + " You can still use Touch Fallback.");
+    return false;
+  }
+
+  setBusyMsg("");
+  camOn = true;
+  calib.done = false;
+  lastVideoTime = -1;
+  raw.t = -1e9;
+  detectErrors = 0;
+  camFrames = 0;
+  updatePipAspect();
+  updateCamBtn();
+  return true;
+}
+
+/* =====================================================================
+   Landing + controls UI
+   ===================================================================== */
+$("btnStart").addEventListener("click", async () => {
+  $("btnStart").disabled = true; $("btnTouch").disabled = true;
+  const ok = await startCamera();
+  $("btnStart").disabled = false; $("btnTouch").disabled = false;
+  if (ok) landing.hidden = true;
+});
+$("btnTouch").addEventListener("click", () => { clearErr(); landing.hidden = true; });
+
+const ctlBtn = $("ctlBtn");
+function setDrawer(open) {
+  ctlPanel.hidden = !open;
+  ctlBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+ctlBtn.addEventListener("click", () => setDrawer(ctlPanel.hidden));
+setDrawer(window.innerWidth >= 640);                      // collapsed by default on narrow screens
+
+function bindSlider(id, outId, key, fmt) {
+  const el = $(id), out = $(outId);
+  const apply = () => { S[key] = parseFloat(el.value); out.textContent = fmt(S[key]); };
+  el.addEventListener("input", apply);
+  apply();
+}
+bindSlider("sStrength", "oStrength", "strength", (v) => v.toFixed(2) + "×");
+bindSlider("sSens",     "oSens",     "sens",     (v) => v.toFixed(2) + "×");
+bindSlider("sSmooth",   "oSmooth",   "smooth",   (v) => v.toFixed(2));
+bindSlider("sLead",     "oLead",     "lead",     (v) => Math.round(v) + " ms");
+bindSlider("sDist",     "oDist",     "zoom",     (v) => v.toFixed(2) + "×");
+
+function setZoom(v) {
+  S.zoom = clamp(v, 0.5, 1.8);
+  $("sDist").value = String(S.zoom);
+  $("oDist").textContent = S.zoom.toFixed(2) + "×";
+}
+
+const qBtns = { fast: $("qFast"), balanced: $("qBal"), sharp: $("qSharp") };
+function setQuality(mode) {
+  S.dprMode = mode;
+  for (const k in qBtns) qBtns[k].classList.toggle("active", k === mode);
+  queueResize();
+}
+qBtns.fast.addEventListener("click", () => setQuality("fast"));
+qBtns.balanced.addEventListener("click", () => setQuality("balanced"));
+qBtns.sharp.addEventListener("click", () => setQuality("sharp"));
+
+$("chkMirror").addEventListener("change", (e) => { S.mirror = e.target.checked; });
+$("chkPause").addEventListener("change", (e) => { S.paused = e.target.checked; });
+
+$("btnRecenter").addEventListener("click", () => {
+  if (faceActive()) { calib.x = filt.x; calib.y = filt.y; calib.logIo = filt.logIo; calib.done = true; }
+  touch.x = 0; touch.y = 0;
+  setZoom(1);
+});
+
+$("btnCam").addEventListener("click", async () => {
+  const b = $("btnCam");
+  if (camOn) { stopCamera(); return; }
+  b.disabled = true; b.textContent = "Starting…";
+  const ok = await startCamera();
+  b.disabled = false;
+  if (!ok) updateCamBtn();
+});
+
+function setPip(collapsed) {
+  pipEl.classList.toggle("collapsed", collapsed);
+  $("pipToggle").textContent = collapsed ? "Show camera" : "Hide camera";
+  measurePip();
+}
+$("pipToggle").addEventListener("click", () => setPip(!pipEl.classList.contains("collapsed")));
+pipBoxEl.addEventListener("click", () => setPip(true));
+
+/* =====================================================================
+   Touch fallback: drag = look around, pinch / wheel = distance
+   ===================================================================== */
+const ptrs = new Map();
+let pinchPrev = 0;
+const pinchDist = () => {
+  const a = [...ptrs.values()];
+  return a.length >= 2 ? Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) : 0;
+};
+
+canvas.addEventListener("pointerdown", (e) => {
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (ptrs.size === 2) pinchPrev = pinchDist();
+});
+canvas.addEventListener("pointermove", (e) => {
+  const p = ptrs.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (faceActive()) return;                               // camera tracking owns the view
+  if (ptrs.size === 1) {
+    touch.x = clamp(touch.x - (dx / Math.max(1, canvas.clientWidth)) * 0.9, -0.6, 0.6);
+    touch.y = clamp(touch.y + (dy / Math.max(1, canvas.clientHeight)) * 0.9, -0.6, 0.6);
+  } else if (ptrs.size >= 2) {
+    const d = pinchDist();
+    if (pinchPrev > 0 && d > 0) setZoom(S.zoom * (pinchPrev / d));
+    pinchPrev = d;
+  }
+});
+const endPtr = (e) => {
+  ptrs.delete(e.pointerId);
+  pinchPrev = ptrs.size >= 2 ? pinchDist() : 0;
+};
+canvas.addEventListener("pointerup", endPtr);
+canvas.addEventListener("pointercancel", endPtr);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  if (!faceActive()) setZoom(S.zoom * Math.exp(e.deltaY * 0.001));
+}, { passive: false });
+["gesturestart", "gesturechange", "gestureend"].forEach((n) =>
+  document.addEventListener(n, (e) => e.preventDefault())
+);
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+/* =====================================================================
+   Main loop
+   ===================================================================== */
+// Frame-rate independent smoothing. s = 0 → instant, higher → slower.
+const ease = (c, t, s, dt) => c + (t - c) * (1 - Math.pow(clamp(s, 0, 0.99), dt * 60));
+
+let lastT = performance.now(), fpsT = lastT, fpsN = 0, uiT = lastT, camT = lastT;
+
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now();
+  const dt = clamp((now - lastT) / 1000, 0.001, 0.1);
+  lastT = now;
+
+  detect(now);
+
+  const active = faceActive(now);
+  let tx, ty, tz;
+  if (active) {
+    // Predict a little ahead to hide camera + render latency (velocity from the One-Euro filter).
+    const ahead = clamp((now - raw.t) / 1000, 0, 0.05) + S.lead / 1000;
+    const px = filt.x + clamp(fx.dx * ahead, -0.06, 0.06);
+    const py = filt.y + clamp(fy.dx * ahead, -0.06, 0.06);
+    const nx = S.mirror ? (calib.x - px) : (px - calib.x);
+    const ny = calib.y - py;                              // image y grows downward
+    const ratio = Math.exp(calib.logIo - filt.logIo);     // closer face → bigger eyes → smaller hz
+    tx = nx * GAIN * S.strength;
+    ty = ny * GAIN * S.strength;
+    tz = HZ0 * S.zoom * Math.pow(ratio, S.sens);
+  } else {
+    tx = touch.x * GAIN * S.strength;
+    ty = touch.y * GAIN * S.strength;
+    tz = HZ0 * S.zoom;
+  }
+
+  // Keep the frustum sane: never invert, never clip into the scene.
+  tx = clamp(tx, -W * 0.7, W * 0.7);
+  ty = clamp(ty, -H * 0.7, H * 0.7);
+  tz = clamp(tz, HZ0 * 0.4, HZ0 * 2.0);
+
+  cur.x = ease(cur.x, tx, S.smooth, dt);
+  cur.y = ease(cur.y, ty, S.smooth, dt);
+  cur.z = ease(cur.z, tz, 1 - (1 - S.smooth) * 0.6, dt);  // depth is noisier, smooth it a bit harder
+
+  applyOffAxis(cur.x, cur.y, cur.z);
+
+  if (!S.paused) {
+    knot.rotation.x += dt * 0.12;
+    knot.rotation.y += dt * 0.20;
+    for (const o of polys) {
+      o.mesh.rotation.x += o.spin.x * dt;
+      o.mesh.rotation.y += o.spin.y * dt;
+      o.mesh.rotation.z += o.spin.z * dt;
+    }
+  }
+
+  renderer.render(scene, camera);
+
+  fpsN++;
+  if (now - fpsT >= 500) {
+    fpsEl.textContent = Math.round((fpsN * 1000) / (now - fpsT)) + " fps";
+    fpsN = 0; fpsT = now;
+  }
+  if (now - camT >= 1000) {
+    camHz = Math.round((camFrames * 1000) / (now - camT));
+    camFrames = 0; camT = now;
+  }
+  if (now - uiT >= 200) {
+    uiT = now;
+    if (camOn && active) {
+      statusEl.textContent = "Head tracking";
+      statusEl.classList.add("live");
+      modeTxtEl.textContent = "camera " + camHz + " Hz (" + delegateUsed + ")";
+    } else if (camOn) {
+      statusEl.textContent = "No face found. Touch works too";
+      statusEl.classList.remove("live");
+      modeTxtEl.textContent = "searching";
+    } else {
+      statusEl.textContent = "Touch mode: drag to look, pinch to zoom";
+      statusEl.classList.remove("live");
+      modeTxtEl.textContent = "touch";
+    }
+    if (!active) pipDotEl.style.opacity = "0";
+    if (!ctlPanel.hidden) {
+      hxEl.textContent = cur.x.toFixed(1);
+      hyEl.textContent = cur.y.toFixed(1);
+      hzEl.textContent = cur.z.toFixed(1);
+    }
+  }
+}
+
+resize();
+applyOffAxis(cur.x, cur.y, cur.z);
+updateCamBtn();
+requestAnimationFrame(frame);
+
+if (!window.isSecureContext) {
+  $("landErr").textContent = "This page isn’t served over HTTPS, so the camera is unavailable. Touch Fallback still works.";
+}
+</script>
+</body>
+</html>
